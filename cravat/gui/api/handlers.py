@@ -14,7 +14,7 @@ def format_response(response, version):
 
 def live_annotate(version=None):
     if not celery_settings()[QUEUE_LIVE_ANNOTATE]['enabled']:
-        return abort(404)
+        abort(404)
     queries = dict(request.values) if request.values else request.json
     annotators = queries.get('annotators', [])
     is_multiuser = g.is_multiuser

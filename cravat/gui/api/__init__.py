@@ -1,7 +1,10 @@
 import json
 import time
+from werkzeug.exceptions import HTTPException
+from json import JSONDecodeError
 
 import requests
+import urllib.parse
 from flask import abort, jsonify
 
 from cravat import admin_util as au
@@ -23,31 +26,19 @@ def format_hgvs_string(hgvs_input):
     if len(hgvs_parts) != 2:
         raise InvalidData('HGVS input invalid.')
     prefix = hgvs_parts[1][0].lower()
-    # TODO: if HGVS API is upgraded to support p., change this here to allow it on single variant page
-    if prefix not in ('g', 'c'):
-        raise InvalidData('HGVS input invalid. Only g. and c. prefixes are supported.')
     end = hgvs_parts[1][1:]
-    return f'{hgvs_parts[0]}:{prefix}{end}'
+    return urllib.parse.quote_plus(f'{hgvs_parts[0]}:{prefix}{end}')
 
 def get_coordinates_from_hgvs_api(queries):
-    if 'hgvs_api_url' not in sysconf:
-        raise abort(500, description='"hgvs_api_url" not found in open cravat configuration.')
+    if 'clingen_api_url' not in sysconf:
+        abort(500, '"clingen_api_url" not found in open cravat configuration.')
     hgvs_input = format_hgvs_string(queries.get('hgvs'))
-    data = {'hgvs': hgvs_input}
-    headers = {'Content-Type': 'application/json'}
-    resp = requests.post(sysconf['hgvs_api_url'], data=json.dumps(data), headers=headers, timeout=20)
+    resp = requests.get(f"{sysconf['clingen_api_url']}?hgvs={hgvs_input}", timeout=20)
     try:
-        resp.raise_for_status()
-    except Exception as e:
-        raise InvalidData(f"Error retrieving data from HGVS API. {hgvs_input} {e}")
-    tokens = resp.json()
-    return {
-        'chrom': tokens['chrom'],
-        'pos': tokens['pos'],
-        'ref_base': tokens['ref'],
-        'alt_base': tokens['alt'],
-        'assembly': tokens['assembly']
-    }
+        data = resp.json()
+    except JSONDecodeError as e:
+        abort(500, f"Error retrieving data from ClinGen Allele Registry API. {e}")
+    return coordinates_from_clingen_json(hgvs_input, data)
 
 def format_allele(base):
     base_string = str(base)
@@ -55,33 +46,58 @@ def format_allele(base):
         base_string = '-'
     return base_string
 
-def coordinates_from_clingen_json(ca_id, data):
-    genomic_alleles = data.get('genomicAlleles')
-    for ga in genomic_alleles:
-        if ga.get('referenceGenome') == 'GRCh38':
-            coords = ga.get('coordinates')[0]
-            return {
-                'chrom': f'chr{ga.get("chromosome")}',
-                'pos': int(coords.get('start')) + 1,
-                'ref_base': format_allele(coords.get('referenceAllele')),
-                'alt_base': format_allele(coords.get('allele')),
-                'assembly': 'hg38'
-            }
-    raise abort(400, description=f'Could not find hg38 coordinates for clingen allele id {ca_id}.')
+def coordinates_from_clingen_json(id, data):
+    if 'errorType' in data:
+        abort(500, {
+            'status_code': 500,
+            'status': f'ClinGen Allele Registry API error converting [{id}]',
+            'detail': data.get('message', data.get('description', 'Clingen Allele Registry API unknown error.'))
+        })
+
+    if 'genomicAlleles' not in data:
+        abort(500, {
+            'status_code': 500,
+            'status': f'ClinGen Allele Registry API error converting [{id}]',
+            'detail': data.get('message', data.get('description', f"ClinGen Allele Registry response does not contain required field 'genomicAlleles' for variant: {id}"))
+        })
+
+    coordinate_list = data.get('genomicAlleles')
+    hg38_coords = next((c for c in coordinate_list if c.get('referenceGenome', '') == 'GRCh38'), None)
+    if not hg38_coords or 'coordinates' not in hg38_coords:
+        abort(500, {
+            'status_code': 500,
+            'status': f'ClinGen Allele Registry API error converting [{id}]',
+            'detail': data.get('message', data.get('description', f"ClinGen Allele Registry response does not contain required field 'genomicAlleles' for variant: {id}"))
+        })
+
+    if 'chromosome' not in hg38_coords:
+        abort(500, {
+            'status_code': 500,
+            'status': f'ClinGen Allele Registry API error converting [{id}]',
+            'detail': data.get('message', data.get('description', f"ClinGen Allele Registry response does not contain required field 'chromosome' for variant: {id}"))
+        })
+
+    details = hg38_coords.get('coordinates')[0]
+    return {
+        'chrom': f'chr{hg38_coords.get("chromosome")}',
+        'pos': int(details.get('start')) + 1,
+        'ref_base': format_allele(details.get('referenceAllele')),
+        'alt_base': format_allele(details.get('allele')),
+        'assembly': 'hg38'
+    }
 
 
 def get_coordinates_from_clingen_id(queries):
     if 'clingen_api_url' not in sysconf:
-        raise abort(500, description='"clingen_api_url" not found in open cravat configuration.')
+        abort(500, '"clingen_api_url" not found in open cravat configuration.')
     ca_id = queries['clingen'].strip().upper()
     headers = {'Content-Type': 'application/json'}
     request_url = f"{sysconf['clingen_api_url']}/{ca_id}"
     resp = requests.get(request_url, headers=headers, timeout=20)
     try:
-        resp.raise_for_status()
+        data = resp.json()
     except Exception as e:
-        raise InvalidData(f"Error retrieving data from Clingen Allele registry. Clingen Allele Registry Id should be formatted like 'CA12345'. {e}")
-    data = resp.json()
+        abort(500, f"Error retrieving data from Clingen Allele registry. Clingen Allele Registry Id should be formatted like 'CA12345'. {e}")
     return coordinates_from_clingen_json(ca_id, data)
 
 
@@ -93,7 +109,9 @@ def get_coordinates_from_dbsnp(queries):
     try:
         all_params = converter.convert_line(dbsnp)
     except Exception as e:
-        raise InvalidData(f"Could not parse DBSNP '{dbsnp}'. Should be formatted like 'rs12345'.")
+        abort(500, f"Could not parse DBSNP '{dbsnp}'. Should be formatted like 'rs12345'.")
+    if not all_params:
+        abort(500, f"DBSNP '{dbsnp}' could not be found. DBSNP IDs should be formatted like 'rs12345'.")
     params = all_params[0]
     params['assembly'] = 'hg38'
     alternates = None
@@ -116,7 +134,7 @@ def get_coordinates_from_request_params(queries):
         try:
             parameters['pos'] = int(parameters['pos'])
         except ValueError as e:
-            raise(abort(400, description="'pos' parameter could not be parsed to int."))
+            abort(400, "'pos' parameter could not be parsed to int.")
         original_input = {'type': 'coordinates', 'input': f'{queries["chrom"]} {queries["pos"]} {queries["ref_base"]} {queries["alt_base"]} {queries.get("assembly")}'}
     elif 'hgvs' in queries.keys() and queries['hgvs'] and 'assembly' in queries.keys():
         # make hgvs api call
@@ -131,14 +149,14 @@ def get_coordinates_from_request_params(queries):
         original_input = {'type': 'dbsnp', 'input': queries['dbsnp']}
         parameters, alternate_alleles = get_coordinates_from_dbsnp(queries)
     else:
-        raise abort(400, description='Required parameters missing. Need either "chrom", "pos", "ref_base", and "alt_base", or "hgvs", or "dbsnp", or "clingen". Parameter "assembly" always required.')
+        abort(400, 'Required parameters missing. Need either "chrom", "pos", "ref_base", and "alt_base", or "hgvs", or "dbsnp", or "clingen". Parameter "assembly" always required.')
     parameters['uid'] = queries.get('uid', '')
     if 'annotators' in queries.keys():
         parameters['annotators'] = queries.get('annotators', '')
     return parameters, original_input, alternate_alleles
 
 
-def live_annotate_worker (queries, annotators, is_multiuser, live_mapper):
+def live_annotate_worker (queries, annotators, is_multiuser,  live_mapper):
     if is_multiuser:
         from cravat.gui.multiuser.db import AdminDb
         global count_single_api_access
@@ -156,11 +174,14 @@ def live_annotate_worker (queries, annotators, is_multiuser, live_mapper):
 
     try:
         coords, original_input, alternate_alleles = get_coordinates_from_request_params(queries)
-    except Exception as e:
-        text = str(e)
-        print(text)
+    except HTTPException as e:
+        code = e.code
+        description = e.description or 'Error determining variant coordinates.'
         q = {key: value for key, value in queries.items()}
-        return jsonify(data={'error': text, 'originalInput': q})
+        return {'status_code': code, 'error': description, 'status': description, 'originalInput': q}
+    except Exception as e:
+        q = {key: value for key, value in queries.items()}
+        return {'status_code': 500, 'error': f"Unexpected server error: {e}"}
     assembly = queries.get('assembly', 'hg38')
     if assembly != 'hg38':
         live_mapper.load_lifter(assembly)
