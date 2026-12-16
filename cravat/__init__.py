@@ -72,7 +72,7 @@ def get_live_annotator(module_name):
         # module.conf = config_loader.get_module_conf(module_name)
         module.setup()
     except:
-        print("    module loading error: {}".format(module.module_name))
+        print("    module loading error: {}".format(module_name))
         import traceback
 
         traceback.print_exc()
