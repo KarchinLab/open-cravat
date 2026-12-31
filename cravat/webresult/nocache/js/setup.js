@@ -3103,6 +3103,8 @@ const widgetCategoryTitles = {
   "cancer": "Cancer",
   "drugs": "Drugs",
   "evolution": "Evolution",
+  "functional": "Functional",
+  "clinical": "Clinical",
   "gene": "Gene",
   "gwas": "GWAS",
   "haplotypes": "Haplotypes",
